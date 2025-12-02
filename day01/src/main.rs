@@ -4,7 +4,6 @@ use std::io::{self, BufRead};
 use std::num::ParseIntError;
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 
-// Custom Error type to combine IO and Parse errors
 #[derive(Debug)]
 enum AppError {
     Io(io::Error),
@@ -48,29 +47,37 @@ impl<const MAX: i32> Dial<MAX> {
         self.0
     }
 
-    pub fn add_with_rollover(self, change: Self) -> (Self, i32) {
-        let new_sum = self.0 + change.0;
+    pub fn apply_change_and_count_rollovers(self, change: i32) -> (Self, i32) {
+        let new_sum = self.0 + change;
         let new_dial = Dial::new(new_sum);
+        // In this case, we're counting the revolutions, so no negative numbers
         let rollovers = new_sum.div_euclid(MAX).abs();
 
         (new_dial, rollovers)
     }
 
-    pub fn add_with_zero_crossing_count(self, change: Self) -> (Self, i32) {
-        let start_point = self.0;
-        let quotient = change.value().div_euclid(MAX);
-        let remainder = change.value().rem_euclid(MAX);
+    pub fn apply_change_and_count_zero_crossings(self, change: i32) -> (Self, i32) {
+        let start = self.0;
+        let new_dial = Dial::new(start + change);
 
-        let extra_crossing = if start_point + remainder >= MAX {
-            1
+        // Slightly different logic for positive and negative changes.
+        let crossings = if change >= 0 {
+            let quotient = change.div_euclid(MAX);
+            let remainder = change.rem_euclid(MAX);
+            let extra = if start + remainder >= MAX { 1 } else { 0 };
+            quotient + extra
         } else {
-            0
+            let abs_change = change.abs();
+            let laps = abs_change.div_euclid(MAX);
+            let rem = abs_change.rem_euclid(MAX);
+
+            // An "extra" backward crossing only happens if we start from a non-zero position
+            // and the partial backward move is enough to pass or land on 0.
+            let extra = if start > 0 && rem >= start { 1 } else { 0 };
+            laps + extra
         };
 
-        let total_crossings = quotient + extra_crossing;
-        let new_dial = Dial::new(start_point) + change;
-
-        (new_dial, total_crossings)
+        (new_dial, crossings)
     }
 }
 
@@ -135,27 +142,27 @@ fn main() -> Result<(), AppError> {
                 .map_err(AppError::from)
                 .and_then(|line| parse_rotation(&line).map_err(AppError::from))
         })
-        .fold(
-            Ok((DialPoint::new(START_POINT), 0, 0)),
-            |acc_result, rotation_result| {
-                acc_result.and_then(|(mut current_point, mut checkpoint_count, mut checkpoint_passed_count)| {
-                    rotation_result.map(|rotation| {
-                        let (next_point, rollovers) = current_point.add_with_zero_crossing_count(DialPoint::new(rotation));
+        .try_fold(
+            (DialPoint::new(START_POINT), 0, 0),
+            |(current_point, checkpoint_count, checkpoint_passed_count), rotation_result| -> Result<_, AppError> {
+                let rotation = rotation_result?;
 
-                        if rollovers < 0 {
-                            println!("Rollovers less than zero! {}", rollovers);
-                        }
+                let (next_point, crossings) =
+                    current_point.apply_change_and_count_zero_crossings(rotation);
 
-                        current_point = next_point;
-                        checkpoint_passed_count += rollovers;
+                let next_checkpoint_passed_count = checkpoint_passed_count + crossings;
 
-                        if current_point == dial_checkpoint {
-                            checkpoint_count += 1;
-                        }
+                let next_checkpoint_count = if next_point == dial_checkpoint {
+                    checkpoint_count + 1
+                } else {
+                    checkpoint_count
+                };
 
-                        (current_point, checkpoint_count, checkpoint_passed_count)
-                    })
-                })
+                Ok((
+                    next_point,
+                    next_checkpoint_count,
+                    next_checkpoint_passed_count,
+                ))
             },
         )?;
 
